@@ -76,7 +76,7 @@ ft serve --model ... --gpu GPU-9e8d7c6b  # the same card by UUID (a unique prefi
 | `--online-quant` | — | Convert the Linear layers and input embedding tables that the checkpoint stores in bf16 at load. `df11` compresses them losslessly to about 11 bits per weight and decodes them bit-for-bit on use: about 30% less VRAM for those weights, at the cost of a decode per use. Layers the checkpoint quantizes, the LM head, a table tied to it, vision encoders and layers whose weight the model reads directly are left as they are, and so are tables under TP > 1; refused when no layer qualifies |
 | `--online-quant-modules` | all | Limit `--online-quant` to these modules: comma-separated checkpoint module names or glob patterns, e.g. `model.layers.*.self_attn,model.embed_tokens` (`model.language_model.layers.*` where the checkpoint nests the text model); a name also covers the modules under it, and one that selects no convertible layer is refused. A fused layer (`qkv_proj`) must be covered in all of its checkpoint parts |
 | `--page-size` | 1 | KV page size; DSV4 forces 128, the TRTLLM backend needs 16/32/64, SWA models require 1 |
-| `--kv-codec` | f16 | KV storage codec: `f16` (stock slabs) or `turbo8`/`turbo4`/`turbo3_tcq`/`turbo2_tcq` — TurboQuant packed storage (FWHT rotation + scalar or TCQ trellis quantization) at 8.125/4.125/3.25/2.25 bits per value. Requires head_dim = multiple of 128 (a 256-dim head stores two rotation groups), page_size=1; reads go through a dequantizing materializer. Quality: turbo8 near-lossless at any model scale; turbo4/turbo3_tcq are calibrated on 27B+ — on 14B-class models prefer turbo8 |
+| `--kv-codec` | f16 | KV storage codec: `f16` (stock slabs) or `turbo8`/`turbo4`/`turbo3_tcq`/`turbo2_tcq` — TurboQuant packed storage (FWHT rotation + scalar or TCQ trellis quantization) at 8.125/4.125/3.25/2.25 bits per value. Requires head_dim == 128, page_size=1; reads go through a dequantizing materializer. Quality: turbo8 near-lossless at any model scale; turbo4/turbo3_tcq are calibrated on 27B+ — on 14B-class models prefer turbo8 |
 | `--kv-codec-tune` | none | Per-channel KV equalization (InnerQ): `innerq` calibrates K/V scales over the first ~2048 stored tokens, then equalizes channels before quantization and unscales at the materializer. Requires a non-f16 `--kv-codec` |
 | `--cache-type` | radix | `radix` (prefix reuse; SWA/GDN-aware variants picked automatically) or `naive` |
 | `--attention-backend`, `--attn` | auto | `trtllm`/`fi`/`fa`/`triton`/`dsv4_sparse`/`dsa`; `prefill,decode` pair allowed; auto picks per model + GPU |
@@ -249,6 +249,10 @@ strategies alike (DeepSeek-V4 experts serve offload only);
 `--moe-backend` is kept for compatibility. See the FTW caveats in
 [models.md](models.md#notes); FTW files from older builds can be repaired with
 [scripts/ftw_hotfix.py](ftw-hotfix.md) instead of reconverting.
+
+FTW files carry weights (and offload expert banks) only — the KV storage codec
+is runtime-only (`--kv-codec`), so a converted checkpoint serves quantized KV
+without reconversion.
 
 ## ft bench bw
 
