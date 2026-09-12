@@ -61,6 +61,7 @@ class TritonMetadata(BaseAttnMetadata):
     attn_logits: torch.Tensor | None = None
     attn_lse: torch.Tensor | None = None
     swa_indices: torch.Tensor | None = None
+    num_kv_splits: torch.Tensor | None = None
 
     def get_last_indices(self, bs: int) -> torch.Tensor:
         return self.cu_seqlens_q_gpu[1 : 1 + bs] - 1
@@ -89,6 +90,45 @@ class TritonAttentionBackend(BaseAttnBackend):
         return max(
             decode_kv_split_cap(bs, max(1, self.num_q_heads), heads, self.device.index, self.kvcache.kv_format)
             for heads in self.kv_heads
+        )
+
+    def _ensure_turbo_decode_scratch(
+        self,
+        metadata: TritonMetadata,
+        bs: int,
+        num_q_heads: int,
+        head_dim: int,
+    ) -> None:
+        """Wave-2 fused-decode scratch (fork layout): splits dim is
+        self.max_kv_splits with an explicit per-request num_kv_splits
+        tensor; independent of the dense path's decode_kv_split_cap
+        layout. No CUDA-graph reuse across paths."""
+        splits = self.max_kv_splits
+        if (
+            metadata.attn_logits is not None
+            and metadata.attn_lse is not None
+            and metadata.num_kv_splits is not None
+            and metadata.attn_logits.shape[0] >= bs
+            and metadata.attn_logits.shape[1] >= num_q_heads
+            and metadata.attn_logits.shape[2] >= splits
+            and metadata.attn_logits.shape[3] >= head_dim
+        ):
+            return
+        metadata.attn_logits = torch.empty(
+            (bs, num_q_heads, splits, head_dim),
+            dtype=torch.float32,
+            device=self.device,
+        )
+        metadata.attn_lse = torch.empty(
+            (bs, num_q_heads, splits),
+            dtype=torch.float32,
+            device=self.device,
+        )
+        metadata.num_kv_splits = torch.full(
+            (bs,),
+            splits,
+            dtype=torch.int32,
+            device=self.device,
         )
 
     def _ensure_decode_scratch(
@@ -132,6 +172,7 @@ class TritonAttentionBackend(BaseAttnBackend):
     ) -> torch.Tensor:
         from freetoken.kernel.triton.attention import (
             decode_paged_attention,
+            decode_paged_attention_turbo,
             extend_paged_attention,
             paged_attention,
         )
@@ -141,46 +182,84 @@ class TritonAttentionBackend(BaseAttnBackend):
         if k is not None:
             self.kvcache.store_kv(k, v, batch.out_loc, layer_id)
 
-        k_raw = self.kvcache.k_cache(layer_id)
-        v_raw = self.kvcache.v_cache(layer_id)
-        kv_heads, head_dim = k_raw.shape[-2], k_raw.shape[-1]
-        assert head_dim == q.shape[-1]
-        k_cache = k_raw.view(-1, kv_heads, head_dim)
-        v_cache = v_raw.view(-1, kv_heads, head_dim)
-
-        kv_args = {
-            "kv_format": self.kvcache.kv_format,
-            "k_scale": self.kvcache.k_scale(layer_id),
-            "v_scale": self.kvcache.v_scale(layer_id),
-        }
         spec = attn_spec or AttentionSpec()
         block_ends = batch.mm_block_ends if spec.bidirectional_mm_blocks else None
         indices = metadata.indices
         if spec.sliding_window is not None and metadata.swa_indices is not None:
             indices = metadata.swa_indices
         scale = spec.sm_scale if spec.sm_scale is not None else q.shape[-1] ** -0.5
-        if metadata.max_q_len <= MAX_DECODE_ROWS and block_ends is None and q.dtype in (torch.float16, torch.bfloat16):
-            bs = metadata.indptr.numel() - 1
-            rows = q.shape[0]
-            self._ensure_decode_scratch(metadata, bs, rows, q.shape[1], q.shape[-1])
-            assert metadata.attn_logits is not None
-            assert metadata.attn_lse is not None
-            return decode_paged_attention(
-                q=q,
-                k_cache=k_cache,
-                v_cache=v_cache,
-                indptr=metadata.indptr,
-                indices=indices,
-                q_positions=metadata.q_positions,
-                attn_logits=metadata.attn_logits[:rows],
-                attn_lse=metadata.attn_lse[:rows],
-                sm_scale=scale,
-                sliding_window=spec.sliding_window,
-                sinks=spec.sinks,
-                qo_indptr=metadata.cu_seqlens_q_gpu,
-                max_q_len=metadata.max_q_len,
-                **kv_args,
-            )
+        pool = self.kvcache
+        if getattr(pool, "is_turbo", False):
+            # Wave-2 fused decode: read the packed slabs directly (no
+            # materializer). Prefill/extend below still materializes.
+            if metadata.is_decode and q.dtype in (torch.float16, torch.bfloat16):
+                bs = metadata.indptr.numel() - 1
+                self._ensure_turbo_decode_scratch(metadata, bs, q.shape[1], q.shape[-1])
+                assert metadata.attn_logits is not None
+                assert metadata.attn_lse is not None
+                assert metadata.num_kv_splits is not None
+                dense = pool._dense(layer_id)
+                return decode_paged_attention_turbo(
+                    q=q,
+                    k_slab=pool._k_packed[dense],
+                    v_slab=pool._v_packed[dense],
+                    indptr=metadata.indptr,
+                    indices=indices,
+                    q_positions=metadata.q_positions,
+                    attn_logits=metadata.attn_logits[:bs],
+                    attn_lse=metadata.attn_lse[:bs],
+                    num_kv_splits=metadata.num_kv_splits[:bs],
+                    max_kv_splits=self.max_kv_splits,
+                    sm_scale=scale,
+                    aux=pool.decode_aux(),
+                    codec=pool.codec,
+                    sliding_window=spec.sliding_window,
+                    sinks=spec.sinks,
+                )
+            k_m, v_m = pool.materialize(layer_id, metadata.indptr, None)
+            # materialize returns page-id-addressable rows: (tokens,
+            # kv_heads, head_dim); they are dequantized fp16, so the
+            # dense-path kernels run with the plain kv_format defaults.
+            kv_heads, head_dim = k_m.shape[-2], k_m.shape[-1]
+            assert head_dim == q.shape[-1]
+            k_cache = k_m
+            v_cache = v_m
+            kv_args = {}
+        else:
+            k_raw = self.kvcache.k_cache(layer_id)
+            v_raw = self.kvcache.v_cache(layer_id)
+            kv_heads, head_dim = k_raw.shape[-2], k_raw.shape[-1]
+            assert head_dim == q.shape[-1]
+            k_cache = k_raw.view(-1, kv_heads, head_dim)
+            v_cache = v_raw.view(-1, kv_heads, head_dim)
+
+            kv_args = {
+                "kv_format": self.kvcache.kv_format,
+                "k_scale": self.kvcache.k_scale(layer_id),
+                "v_scale": self.kvcache.v_scale(layer_id),
+            }
+            if metadata.max_q_len <= MAX_DECODE_ROWS and block_ends is None and q.dtype in (torch.float16, torch.bfloat16):
+                bs = metadata.indptr.numel() - 1
+                rows = q.shape[0]
+                self._ensure_decode_scratch(metadata, bs, rows, q.shape[1], q.shape[-1])
+                assert metadata.attn_logits is not None
+                assert metadata.attn_lse is not None
+                return decode_paged_attention(
+                    q=q,
+                    k_cache=k_cache,
+                    v_cache=v_cache,
+                    indptr=metadata.indptr,
+                    indices=indices,
+                    q_positions=metadata.q_positions,
+                    attn_logits=metadata.attn_logits[:rows],
+                    attn_lse=metadata.attn_lse[:rows],
+                    sm_scale=scale,
+                    sliding_window=spec.sliding_window,
+                    sinks=spec.sinks,
+                    qo_indptr=metadata.cu_seqlens_q_gpu,
+                    max_q_len=metadata.max_q_len,
+                    **kv_args,
+                )
         if (
             (not metadata.is_decode)
             and q.dtype in (torch.float16, torch.bfloat16)
