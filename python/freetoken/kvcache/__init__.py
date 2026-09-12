@@ -143,6 +143,8 @@ def create_kv_pool(config, num_pages: int, device: torch.device, dtype: torch.dt
         kv_format=getattr(config, "kv_format", NONE),
         num_state_rows=num_state_rows,
         qsa_index_fp8=getattr(config, "indexer_kv_dtype", "auto") == "fp8",
+        kv_codec=getattr(config, "kv_codec", "f16"),
+        kv_codec_tune=getattr(config, "kv_codec_tune", "none"),
     )
 
 
@@ -158,6 +160,8 @@ def create_kvcache_pool(
     kv_format: KVFormat = NONE,
     num_state_rows: Sequence[int] = (),
     qsa_index_fp8: bool = False,
+    kv_codec: str = "f16",
+    kv_codec_tune: str = "none",
 ) -> BaseKVCachePool:
     if model_config.has_swa_attention:
         from .hybrid_swa_pool import HybridSWAKVCache, ordered_window_states
@@ -288,6 +292,23 @@ def create_kvcache_pool(
         )
 
     spec = kv_specs[0] if len(kv_specs) == 1 else None
+    if kv_codec != "f16":
+        from .turbo_pool import TurboKVCache
+
+        pool = TurboKVCache(
+            num_kv_heads=spec.num_kv_heads if spec is not None else model_config.num_kv_heads,
+            num_pages=num_pages,
+            page_size=page_size,
+            num_layers=model_config.num_layers,
+            head_dim=spec.head_dim if spec is not None else model_config.head_dim,
+            device=device,
+            dtype=dtype,
+            codec=kv_codec,
+            layer_ids=layer_ids,
+        )
+        if kv_codec_tune == "innerq":
+            pool.arm_innerq_calibration()
+        return pool
     return MHAKVCache(
         num_kv_heads=spec.num_kv_heads if spec is not None else model_config.num_kv_heads,
         num_pages=num_pages,
