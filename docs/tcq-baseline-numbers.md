@@ -74,23 +74,51 @@ First soak of a head_dim-256 (dual rotation group) checkpoint. Findings:
   10 turns, 512 tok) diverge identically on turbo8 and turbo3_tcq, with and
   without --spec-mtp; concurrent duplicate requests are always identical.
 
-### The codec-independent first-reuse flip (open ticket)
+### The first-reuse flip — root-caused (2026-09-22): greedy near-tie lottery, not a server bug
 
-Config matrix (35B, same harness): turbo3+spec DIVERGED, turbo3 plain
-DIVERGED, turbo8 plain DIVERGED (cold server), turbo8 plain warm-tree
-STABLE, turbo8+spec (twice) STABLE. Pattern: exactly one turn-0 prompt
-flips EOS-boundary length (0 vs 8–25 tokens) between pass 1 (fresh-computed
-prefix, chunked prefill) and pass 2 (radix-cached prefix); all later turns
-and both cache-hot reruns of the same prompt are byte-identical. So the
-asymmetry is **fresh-vs-cached on the FIRST reuse only**, not codec
-quantization noise and not the spec path. Prime suspect: the hybrid-radix
-GDN snapshot donate/restore pair (`_build_track_metadata` ×64-boundary
-snapshot in `attention/linear.py`, `_cache_req_hybrid` donation,
-`_restore_linear_states` COW restore) — semantics read consistent under
-audit, so the next step is a stateprobe-style A/B (restored state vs
-recomputed state at an identical boundary). Masking hypothesis for the
-stable turbo8+spec cells: the spec arm re-verifies the first tokens after
-every restore (row A re-forward), hiding a stale-state first step.
+Final picture after a full day of controlled bisection. The signature — pass-2
+turn-0 differs from pass-1 turn-0 (0 vs 9 content chars) while turns 1–9 are
+byte-stable — is **greedy sampling flipping one near-tie token** when the
+compute path changes, not state corruption anywhere in the stack. The "0
+chars" side is the thinking model burning the whole 512-token budget on
+reasoning; a flipped early token changes whether reasoning terminates in
+budget (9 chars) or not (0 chars).
+
+Eliminated, each with a decisive experiment:
+1. **bf16-rounded snapshot state**: dead — the fp32 `h_track` hardening kept
+   the IDENTICAL signature (`test_fla_track_snapshot_fp32.py` proves
+   snapshot == kernel registers bit-exact).
+2. **KV codec quant noise**: dead — the flip reproduced on f16 KV (lossless
+   pages) with the same signature; and identical flips across turbo3/turbo8
+   refute any noise model.
+3. **GDN resume math**: dead — kernel probes (`/tmp` resume_probe) show
+   two-stage resume seeded from the fp32 boundary state is **bit-exact** vs
+   the continuous chain (fp32 pools); server-side, a cold-vs-resume A/B with
+   the real 9-token tail produced identical 511-token outputs.
+4. **Triton autotune benchmark corruption**: dead — the GDN `fwd_h` kernel is
+   single-config by design (in-place state write), and no multi-config +
+   in-place kernel exists on either path. (The "cold autotune wrong numerics"
+   scare was an editable-install artifact: a HEAD worktree run importing the
+   main tree's mid-repair code. Final tree: 504 passed, cold caches.)
+5. **Radix resume path**: exonerated as corruption — `--cache-type naive`
+   (no resume at all) is byte-stable, but so is radix once kernel configs
+   settled (below). Resume restores exact state; it only changes kernel
+   shapes (9-token tail re-prefill vs full prefill).
+
+Mechanism: kernel-config-dependent rounding. Attention/MoE/GEMM tile configs
+key on batch shapes; a resume-tail prefill selects different tiling than the
+full prefill → ~1e-7 logit deltas → one greedy argmax flips on a prompt that
+sits on a top-2 razor edge. Same class as the known concurrent-batch
+nondeterminism (`concurrent_pair_identical: false` on some boots). Boot-level
+correlation with the persisted triton autotune cache: after the day's 504-test
+sweep repopulated config winners, radix soaks went byte-stable on consecutive
+boots (manual resume probe + full soak + naive all stable, 2026-09-22
+afternoon) with zero source changes to the path. Greedy cross-path bit-equality
+is not a contract any serving engine holds — production runs temperature=1.0.
+
+Ticket closed as WORKING-AS-DESIGNED (documented). Actionable residue: none
+in the engine; harness-side, greedy multi-turn soaks should pin the autotune
+cache state (or run one config-warming pass) before comparing passes.
 
 ## (historical) 30-min soak — RESOLVED (materializer page-id bug)
 
