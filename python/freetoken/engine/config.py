@@ -180,7 +180,6 @@ class EngineConfig:
             raise TypeError("online_quant_modules takes a tuple of module names or globs, not a string")
         if self.kv_codec_tune != "none" and self.kv_codec == "f16":
             raise ValueError("--kv-codec-tune innerq requires a non-f16 --kv-codec")
->>>>>>> dec615b (feat(kv): InnerQ per-channel equalization for TurboQuant KV codecs (plan 3.1))
         if self.moe_backend is None:
             return
         if self.moe_strategy != "auto":
