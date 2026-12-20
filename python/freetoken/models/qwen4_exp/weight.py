@@ -269,7 +269,7 @@ def iter_weights(
     ``include_moe_experts`` yields a bf16 checkpoint's stacked ``experts.{gate_up_proj,down_proj}`` as stored; block-fp8 and NVFP4 experts come from the expert-bank reader.
     """
     hf_config = cached_load_hf_config(model_path)
-    if get_tp_info().size > 1 and (include_vision or hf_config.model_type != "qwen4_exp"):
+    if get_tp_info().size > 1 and (include_vision or hf_config.model_type not in ("qwen4_exp", "qwen4_moe")):
         raise NotImplementedError("qwen4_exp tensor-parallel weight loading requires Qwen3.8 Flash Next in text-only mode")
     stacked = include_moe_experts and parse_config(hf_config).expert_quant == "none"
     if not include_non_moe and not stacked:

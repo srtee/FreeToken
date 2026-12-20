@@ -129,6 +129,8 @@ def iter_expert_tensors_parallel(
     _DONE = object()
     err: list[BaseException] = []
 
+    stop = threading.Event()
+
     def _reader():
         try:
             for shard, (hdr, base, runs) in plans.items():
@@ -146,11 +148,22 @@ def iter_expert_tensors_parallel(
                     else:
                         buf = mmap.mmap(-1, -(-(end - start) // _ODIRECT_BLK) * _ODIRECT_BLK)
                         read_range_into(buf, path, file_offset=start, nbytes=end - start, workers=workers, chunk=chunk, drop_cache=drop_cache)
-                    q.put((buf, start, hdr, base, names, end - start))
+                    while not stop.is_set():
+                        try:
+                            q.put((buf, start, hdr, base, names, end - start), timeout=1)
+                            break
+                        except queue.Full:
+                            continue
         except BaseException as e:  # surface reader errors to the consumer
             err.append(e)
         finally:
-            q.put(_DONE)
+            # consumer gone -> nothing to deliver; a blocking put here deadlocks
+            while not stop.is_set():
+                try:
+                    q.put(_DONE, timeout=1)
+                    break
+                except queue.Full:
+                    continue
 
     from freetoken.utils.progress import byte_bar
 
@@ -173,6 +186,7 @@ def iter_expert_tensors_parallel(
             del mv, buf  # freed once the consumer drops the last yielded tensor of this read
     finally:
         bar.close()
+        stop.set()
         th.join()
     if err:
         raise err[0]

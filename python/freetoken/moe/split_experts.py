@@ -71,7 +71,14 @@ class SplitExperts:
         # only while their GPUs compute alike (FREETOKEN_CHECK_SPLIT_EXPERTS=1 checks it)
         gpus = [g for *_, g in records]
         if len(set(gpus)) != 1:
-            raise ValueError(f"GPUs that split the routed experts must be one model, but they are {[name for name, _ in gpus]} (by rank)")
+            same_cc = len({cc for _, cc in gpus}) == 1
+            if os.getenv("FREETOKEN_ALLOW_MIXED_GPU_TP") == "1" and same_cc:
+                logger.warning_rank0(
+                    f"TP expert split over mixed GPUs {[name for name, _ in gpus]}: same compute capability "
+                    f"{gpus[0][1]}, so the kernels agree numerically; set FREETOKEN_CHECK_SPLIT_EXPERTS=1 to verify"
+                )
+            else:
+                raise ValueError(f"GPUs that split the routed experts must be one model, but they are {[name for name, _ in gpus]} (by rank)")
         # each GPU picks its expert kernel for itself (W4A4 NVFP4 only where the GPU runs it), but the shared banks, the
         # placement's alignment and the bank loader's collectives follow one kernel
         kernels = [kernel for _, _, _, kernel, _ in records]

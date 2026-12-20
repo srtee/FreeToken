@@ -109,7 +109,9 @@ def _tp_slice_pieces(pieces, config):
     start, end = tp.rank * i_local, (tp.rank + 1) * i_local
 
     def _slice(name: str, t: torch.Tensor) -> torch.Tensor:
-        if name.endswith("_global"):
+        if name.endswith("_global") or name.endswith("_input"):
+            # per-tensor global scales and per-expert activation-input scales
+            # are replicated on every rank; nothing to slice
             return t
         scale = name.endswith("_scale")
         base = name[: -len("_scale")] if scale else name
@@ -209,10 +211,10 @@ def iter_nvfp4_expert_pieces(
         for name, tensor in iter_expert_tensors_parallel(folder, lambda n: n in wanted, workers=workers, chunk=chunk):
             yield name, _ingest(spec, act, wanted[name][2], tensor)
 
-    return _tp_slice_pieces(
-        per_expert_pieces(_parallel() if parallel else _serial(), wanted.get, tensors_per_expert=per_expert),
-        config,
-    )
+    # Full-width pieces: shared_banks._fill_targets slices to the rank via
+    # kernel.pack(slicing.slice_pieces(piece, bank.interval), ...) — slicing here
+    # (the old fork flow) would double-slice against a different bank layout.
+    return per_expert_pieces(_parallel() if parallel else _serial(), wanted.get, tensors_per_expert=per_expert)
 
 
 __all__ = ["Nvfp4ExpertSourceSpec", "iter_nvfp4_expert_pieces"]
