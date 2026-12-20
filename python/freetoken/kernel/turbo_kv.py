@@ -22,10 +22,42 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from .utils import KernelConfig, load_jit, make_cpp_args
+from .utils import KernelConfig
 
 if TYPE_CHECKING:
     from tvm_ffi import Module
+
+# Upstream main moved kernel JIT to NVRTC `__global__` templates bound via the
+# host module; the turbo kernels still use tvm-ffi wrapper structs, so keep the
+# retired tvm-ffi `load_inline` path locally instead of rewriting the .cu.
+_JIT_DIR = pathlib.Path(__file__).parent / "csrc" / "jit"
+
+
+def make_cpp_args(*args: int | float | bool) -> str:
+    return ", ".join(str(a).lower() if isinstance(a, bool) else str(a) for a in args)
+
+
+def load_jit(
+    name: str,
+    *template_args: str,
+    cuda_files: list[str] | None = None,
+    cuda_wrappers: list[tuple[str, str]] | None = None,
+) -> Module:
+    from tvm_ffi.cpp import load_inline
+
+    from freetoken.kernel._toolchain import check_nvcc_matches_torch
+
+    check_nvcc_matches_torch()
+    cuda_sources = [f'#include "{_JIT_DIR / f}"' for f in (cuda_files or [])]
+    cuda_sources += [f'TVM_FFI_DLL_EXPORT_TYPED_FUNC({export}, ({kernel}));' for export, kernel in (cuda_wrappers or [])]
+    return load_inline(
+        name,
+        cpp_sources=[],
+        cuda_sources=cuda_sources,
+        extra_cflags=["-std=c++20", "-O3"],
+        extra_cuda_cflags=["-std=c++20", "-O3", "--expt-relaxed-constexpr"],
+        extra_include_paths=[str(pathlib.Path(__file__).parent / "csrc" / "include")],
+    )
 
 CODEBOOK_DIR = pathlib.Path(__file__).parent / "codebooks"
 
@@ -92,10 +124,10 @@ def _upload_into(module: Module) -> None:
     JIT module carries its own copy of the symbols) and initialize the
     InnerQ scales to identity (device arrays are zero-initialized, which
     would zero the KV groups until real scales are uploaded)."""
-    cb3k = _load_codebook(CODEBOOK_DIR / "tcq3bit_k.bin", 512)
-    cb3v = _load_codebook(CODEBOOK_DIR / "tcq3bit_v.bin", 512)
-    cb2k = _load_codebook(CODEBOOK_DIR / "tcq2bit_k.bin", 256)
-    cb2v = _load_codebook(CODEBOOK_DIR / "tcq2bit_v.bin", 256)
+    cb3k = _load_codebook(CODEBOOK_DIR / "tcq3bit_k.bin", 512).cuda()
+    cb3v = _load_codebook(CODEBOOK_DIR / "tcq3bit_v.bin", 512).cuda()
+    cb2k = _load_codebook(CODEBOOK_DIR / "tcq2bit_k.bin", 256).cuda()
+    cb2v = _load_codebook(CODEBOOK_DIR / "tcq2bit_v.bin", 256).cuda()
     module.upload(cb3k, cb3v, cb2k, cb2v)
     if hasattr(module, "innerq_init"):
         module.innerq_init(torch.zeros(1, dtype=torch.float32, device="cuda"))

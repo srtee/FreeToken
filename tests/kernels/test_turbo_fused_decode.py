@@ -68,7 +68,7 @@ def _materializer_reference(pool, codec, head_dim, q, indptr, indices, q_pos,
     return decode_paged_attention(
         q=q, k_cache=k_m, v_cache=v_m, indptr=indptr, indices=indices,
         q_positions=q_pos, attn_logits=logits, attn_lse=lse,
-        num_kv_splits=splits, max_kv_splits=max_splits,
+        max_kv_splits=max_splits,
         sm_scale=head_dim ** -0.5,
     )
 

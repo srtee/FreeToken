@@ -23,8 +23,8 @@
 // uint8 buffers; K uses the K codebook, V the V codebook (TCQ split books).
 
 #include <freetoken/tensor.h>
-#include <freetoken/utils.cuh>
 #include <freetoken/utils.h>
+#include <freetoken/launch.h>
 
 #include <tvm/ffi/container/tensor.h>
 
