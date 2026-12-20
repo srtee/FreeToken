@@ -92,7 +92,13 @@ def _known_specials(special: dict, fast) -> dict:
 
 def load_gguf_tokenizer(model_path: str):
     from transformers import PreTrainedTokenizerFast
-    from transformers.integrations.gguf import convert_gguf_tokenizer, get_gguf_tokenizer
+    from transformers.integrations.ggml import convert_gguf_tokenizer
+    from transformers.integrations.gguf import get_gguf_tokenizer
+
+    # transformers' arch gate splits qwen35/qwen35moe; both GGUF families embed the same
+    # qwen35 tokenizer, so register the alias before reading the file
+    from transformers.integrations.gguf.gguf_tokenizer_mapping import GGUF_TOKENIZER_ARCHS
+    GGUF_TOKENIZER_ARCHS.setdefault("qwen35moe", GGUF_TOKENIZER_ARCHS["qwen35"])
 
     arch, tok_dict, special = get_gguf_tokenizer(model_path)
     fast, _ = convert_gguf_tokenizer(arch, tok_dict)

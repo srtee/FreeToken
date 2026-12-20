@@ -25,7 +25,7 @@ class CacheManagerCreator(Protocol):
 SUPPORTED_CACHE_MANAGER = Registry[CacheManagerCreator]("Cache Manager")
 
 
-def resolve_pool_class(model_config: ModelConfig) -> type[BaseKVCachePool]:
+def resolve_pool_class(model_config: ModelConfig, kv_codec: str = "f16") -> type[BaseKVCachePool]:
     """attn_type -> KV pool family, the dispatch shared by ``create_kv_pool`` and the
     engine's pre-pool sizing calls (the classmethod cost/solve surface). Driven by the
     group-spec walk (same source as the backend capability matrix); getattr fallbacks
@@ -38,6 +38,10 @@ def resolve_pool_class(model_config: ModelConfig) -> type[BaseKVCachePool]:
             from .dsv4.v4_pool import DSV4PagedKVCache
 
             return DSV4PagedKVCache
+        if kv_codec != "f16":
+            from .turbo_pool import TurboKVCache
+
+            return TurboKVCache
         from .mha_pool import MHAKVCache
 
         return MHAKVCache
@@ -76,6 +80,10 @@ def resolve_pool_class(model_config: ModelConfig) -> type[BaseKVCachePool]:
         from .bsa_pool import BSAKVCache
 
         return BSAKVCache
+    if kv_codec != "f16":
+        from .turbo_pool import TurboKVCache
+
+        return TurboKVCache
     from .mha_pool import MHAKVCache
 
     return MHAKVCache
