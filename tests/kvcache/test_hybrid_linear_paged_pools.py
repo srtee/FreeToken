@@ -148,7 +148,7 @@ def _qwen35_like_config(mtp_layers=1):
         tie_word_embeddings=False, num_experts=8, num_experts_per_tok=2,
         moe_intermediate_size=64, norm_topk_prob=True, model_type="qwen3_5_moe",
         architectures=["Qwen3_5MoeForConditionalGeneration"], moe_enabled=True,
-        attention_groups=groups, mtp_num_hidden_layers=mtp_layers,
+        attention_groups=groups,
     )
 
 

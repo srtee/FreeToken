@@ -292,15 +292,14 @@ def create_kvcache_pool(
         )
 
     spec = kv_specs[0] if len(kv_specs) == 1 else None
-    # The MTP draft head's KV rows live at layer index num_layers (one per
-    # mtp layer) — the extended full-attn group's layer_ids include them, so
-    # the pool's global-id validation bound must cover them on BOTH pool
-    # paths. The bound is bookkeeping only: storage stays len(layer_ids).
+    # The bound must cover every id attention may present: looped-decoder KV
+    # layers (kv_layer_count), shared-layer remaps and MTP draft rows appended
+    # to a full-attn group's layer_ids. Bookkeeping only: storage stays
+    # len(layer_ids).
     n_pool_layers = max(
-        model_config.num_layers,
+        model_config.kv_layer_count,
         len(layer_ids) if layer_ids is not None else 0,
-        model_config.num_layers
-        + (getattr(model_config, "mtp_num_hidden_layers", 0) or 0),
+        *(max(g.layer_ids) + 1 for g in kv_specs if g.layer_ids),
     )
     if kv_codec != "f16":
         from .turbo_pool import TurboKVCache
@@ -329,7 +328,7 @@ def create_kvcache_pool(
         num_layers=max(
             model_config.kv_layer_count,
             n_pool_layers,
-        )
+        ),
         head_dim=spec.head_dim if spec is not None else model_config.head_dim,
         device=device,
         dtype=dtype,
