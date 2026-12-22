@@ -272,7 +272,17 @@ def _validate_kv_format(config, model_config) -> None:
     if config.dtype != torch.bfloat16:
         raise ValueError(f"--kv-cache-dtype {kv_format.name} needs --dtype bfloat16, got {config.dtype}")
     if config.tp_info.size != 1:
-        raise ValueError(f"--kv-cache-dtype {kv_format.name} does not support tensor parallelism yet")
+        # per-token-head and nvfp4 quantization are per-KV-head (codes and scales
+        # are head-local; the store/attend grids run one program per head), so TP
+        # is safe when the pool's per-rank head count is a whole number — the same
+        # condition mha_pool.div_even already relies on for f16
+        from freetoken.utils.misc import div_even
+        n_kv = model_config.num_kv_heads
+        if div_even(n_kv, config.tp_info.size, allow_replicate=False) != n_kv // config.tp_info.size:
+            raise ValueError(
+                f"--kv-cache-dtype {kv_format.name} under TP needs num_kv_heads ({n_kv}) "
+                f"divisible by TP size ({config.tp_info.size})"
+            )
 
 
 def _validate_attention_backend_choice(config, override, required: frozenset[AttnType]) -> None:
