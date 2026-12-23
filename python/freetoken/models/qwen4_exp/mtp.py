@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Iterator
 import torch
 
 from freetoken.core import get_global_ctx
+from freetoken.distributed import get_parallel
 from freetoken.layers import GemmaPlusOneRMSNorm, LinearReplicated, OPList
 from freetoken.layers.base import BaseOP
 from freetoken.layers.quantization import finalize_quant
@@ -199,6 +200,13 @@ class Qwen4ExpMTPDraft(BaseOP):
             weights = iter_nextn_weights(model_path, draft.config)
         else:
             weights = iter_mtp_weights(model_path, device)
+        # the engine shards the target's dense load via shard_weights; the draft
+        # builds its own sharded modules, so its checkpoint tensors need the same
+        # cut, by the draft's own shard specs
+        if (tp := get_parallel().tp).size > 1:
+            from freetoken.distributed.plan import shard_weights
+
+            weights = shard_weights(draft, weights, tp)
         for name, tensor in weights:
             if name not in expected:
                 raise ValueError(f"{model_path}: unexpected MTP tensor {name!r}")
@@ -214,6 +222,20 @@ class Qwen4ExpMTPDraft(BaseOP):
             banks = nextn_expert_banks(model_path, device)
         else:
             pieces = iter_mtp_expert_pieces(model_path)
+            # under TP the draft's MoE module holds this rank's intermediate slice;
+            # cut each full-width checkpoint piece accordingly, as the target's
+            # shared-bank load does with ExpertSlicing
+            if (tp := get_parallel().tp).size > 1:
+                from freetoken.layers.quantization.moe.shard import Interval
+
+                slicing = moe.quant_method.expert_slicing()
+                full = slicing.intermediate
+                view = Interval(tp.rank * full // tp.size, (tp.rank + 1) * full // tp.size)
+                slicing.check(view)
+                pieces = [
+                    (bank_layer, e0, e1, slicing.slice_pieces(piece, view))
+                    for bank_layer, e0, e1, piece in pieces
+                ]
             banks = build_expert_banks(moe.quant_method, 1, pieces, device=device, resident=True)
         attach_resident_banks([moe], banks)
         # not the root: it reaches the target's embedding, which the target finalized already
