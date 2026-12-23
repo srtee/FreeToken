@@ -473,6 +473,12 @@ def _load_bank_cache(cache_dir: str | None, fp: dict, method, num_layers: int, w
     if banks is None:
         return None
     object.__setattr__(banks, "quant_format", fp["format"])
+    # The FTW file's quant_format tag maps nvfp4 packing to the first (kind,
+    # kernel) in LEGACY_FORMAT (triton), losing which kernel actually packed
+    # it; the fingerprint that gated this hit carries the true one.
+    if stored.get("kernel"):
+        object.__setattr__(banks, "kind", stored["kind"])
+        object.__setattr__(banks, "kernel", stored["kernel"])
     if stored.get("ggml_types"):
         object.__setattr__(banks, "ggml_types", stored["ggml_types"])
     if method is not None and banks.layout is None:
