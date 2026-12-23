@@ -52,12 +52,9 @@ class Proposer:
 
     @classmethod
     def adjust_config(cls, config, override) -> None:
-        """Raise if this proposer cannot serve the config; the base rejects TP > 1."""
-        if config.tp_info.size > 1:
-            raise ValueError(
-                "speculative decoding needs --tp 1 for now: without a cross-rank agreement on the drafts, "
-                "near-tied draft argmaxes can differ between ranks and the ranks diverge"
-            )
+        """Raise if this proposer cannot serve the config. TP > 1 is allowed: SpecRunner makes
+        rank 0 the sole authority on the drafts and the verify outcome, so near-tied argmaxes
+        and samples cannot diverge the ranks."""
 
     @classmethod
     def prepare_target(cls, config, model) -> None:

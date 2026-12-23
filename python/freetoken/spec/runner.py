@@ -81,6 +81,12 @@ class SpecRunner:
         """Second construction phase, after the pools and before graph capture."""
         self.engine = engine
         self._host = torch.zeros(self.config.max_running_req + 1, self.k + 2, dtype=torch.int64, pin_memory=True)
+        # cross-rank agreement (tp > 1): rank 0 samples, the gloo CPU group carries the outcome
+        self._cpu_group = engine.tp_cpu_group if self.config.tp_info.size > 1 else None
+        self._draft_host = (
+            torch.zeros(self.config.max_running_req, self.k, dtype=torch.int64, pin_memory=True)
+            if self._cpu_group is not None else None
+        )
         pool = engine.linear_state_pool
         states = {s.name: pool.slot_state(s.name) for s in self.config.spec_slot_states} if pool is not None else {}
         self.proposer.attach(DraftContext(
@@ -105,6 +111,14 @@ class SpecRunner:
         rows = make_device_tensor([r.table_idx for r in reqs], torch.int64, self.device)
         cols = make_device_tensor([r.cached_len for r in reqs], torch.int64, self.device)
         self._proposal = self.proposer.propose(reqs, rows, token_pool[rows, cols])
+        if self._cpu_group is not None:
+            # rank 0 is the sole authority on the drafts: a near-tied chain argmax can differ
+            # between ranks otherwise, and the ranks diverge into different token streams
+            ids = self._proposal.draft_token_ids
+            buf = self._draft_host[: ids.shape[0]]
+            buf.copy_(ids)  # blocking: the broadcast reads the host buffer
+            torch.distributed.broadcast(buf, src=0, group=self._cpu_group)
+            ids.copy_(buf, non_blocking=True)
         cols = cols.unsqueeze(1) + 1 + torch.arange(self.k, device=self.device)
         token_pool[rows.unsqueeze(1), cols] = self._proposal.draft_token_ids.to(token_pool.dtype)
 
@@ -123,10 +137,18 @@ class SpecRunner:
         else:
             out, emitted = reject(logits, drafts, sample_args, engine.sampler)
         host = self._host[:bs]
-        host.copy_(torch.cat([out, emitted.unsqueeze(1)], dim=1), non_blocking=True)
+        if self._cpu_group is not None:
+            # rank 0 is the sole authority on the verify outcome: without the agreement a near-tied
+            # sample can differ between ranks and the ranks diverge into different token streams
+            host.copy_(torch.cat([out, emitted.unsqueeze(1)], dim=1))  # blocking: the broadcast reads it
+            torch.distributed.broadcast(host, src=0, group=self._cpu_group)
+            out.copy_(host[:, :width], non_blocking=True)
+            emitted.copy_(host[:, width], non_blocking=True)
+        else:
+            host.copy_(torch.cat([out, emitted.unsqueeze(1)], dim=1), non_blocking=True)
         copy_done = torch.cuda.Event()
         copy_done.record(engine.stream)
-        # after the D2H is queued: the drain waits for the copy only, while the draft's work overlaps it
+        # the drain waits for the copy only, while the draft's work overlaps what follows it
         self.proposer.post_verify(batch, out, emitted)
         return SpecForwardOutput(out, host[:, :width], copy_done, host[:, width])
 
