@@ -38,6 +38,11 @@ class TurboKVCache(MHAKVCache):
     # stats; then the pool computes buun-formula scales and uploads them.
     # One global [128] accumulator set shared by K and V (buun semantics).
     CALIBRATION_TOKENS = 2048
+    """MHAKVCache with packed quantized storage and a materializer."""
+
+    # A paged subclass (TurboQSAPool) reuses the row-addressed slabs directly;
+    # only the fused MHA decode path needs page_size=1.
+    ALLOWS_PAGED = False
 
     def __init__(
         self,
@@ -50,6 +55,7 @@ class TurboKVCache(MHAKVCache):
         device: torch.device,
         codec: str,
         layer_ids: Sequence[int] | None = None,
+        **base_kwargs,
     ) -> None:
         if codec not in CODEC_SPECS:
             raise ValueError(f"unknown kv codec {codec!r}")
@@ -58,7 +64,7 @@ class TurboKVCache(MHAKVCache):
                 f"turbo KV codecs require head_dim to be a multiple of the "
                 f"128-element rotation group, got {head_dim}"
             )
-        if page_size != 1:
+        if page_size != 1 and not self.ALLOWS_PAGED:
             raise ValueError("turbo KV pools require page_size=1")
         if dtype not in (torch.float16, torch.bfloat16, torch.float32):
             raise ValueError(f"turbo KV quantize needs fp16/bf16/fp32 input, got {dtype}")
@@ -82,6 +88,7 @@ class TurboKVCache(MHAKVCache):
             dtype=dtype,
             device=device,
             layer_ids=layer_ids,
+            **base_kwargs,
         )
         self._alloc_packed()
 

@@ -229,6 +229,36 @@ def create_kvcache_pool(
             kv_format=kv_format,
         )
 
+    # Turbo-coded QSA: a --kv-codec QSA pool keeps the f16 index slab and ring
+    # but packs the paged K/V slabs with the turbo codec.
+    if len(kv_specs) == 1 and kv_specs[0].attn_type == _AttnType.QSA and kv_codec != "f16":
+        from .turbo_pool import CODEC_SPECS
+        from .qsa_pool import QSAKVCache, TurboQSAPool
+
+        if kv_codec not in CODEC_SPECS:
+            raise ValueError(f"unknown kv codec {kv_codec!r}")
+        spec = kv_specs[0]
+        return TurboQSAPool(
+            num_kv_heads=spec.num_kv_heads,
+            num_layers=model_config.num_layers,
+            head_dim=spec.head_dim,
+            num_pages=num_pages,
+            page_size=page_size,
+            dtype=dtype,
+            device=device,
+            codec=kv_codec,
+            index_head_dim=spec.index_head_dim,
+            num_index_layers=spec.num_index_layers,
+            index_ratio=spec.index_ratio,
+            num_req_slots=num_req_slots if num_req_slots is not None else (model_config.max_running_req + 1),
+            ring_capacity=QSAKVCache.ring_capacity_for(
+                spec.index_ratio, num_speculative_tokens
+            ),
+            layer_ids=spec.layer_ids,
+            mrope=model_config.model_is_mrope,
+            index_fp8=qsa_index_fp8,
+        )
+
     # QSA (Qwen3.8-Flash-Next): the same GQA group, but it stores one index key per
     # index_ratio tokens and adds per-request tiers sized by the concurrency, not the pages.
     # layer_ids is mandatory here -- the model is hybrid-linear, and letting MHAKVCache back

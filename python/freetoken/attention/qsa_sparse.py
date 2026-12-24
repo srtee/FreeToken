@@ -41,6 +41,7 @@ from freetoken.core import Batch, get_global_ctx
 from freetoken.utils import init_logger
 
 from .base import AttentionSpec, BaseAttnBackend, BaseAttnMetadata
+from freetoken.kvcache.format import NONE
 
 logger = init_logger(__name__)
 
@@ -319,6 +320,57 @@ class QSASparseAttnBackend(BaseAttnBackend):
         # NOTE: in one kernel a ring write can hit a row a straddling group still has to read once a request has more rows than this
         store_ring = md.max_extend_len <= self.ring_capacity - self.ratio + 1
         ring = self.kvcache.pending_ring(slot)
+        if getattr(self.kvcache, "is_turbo", False):
+            # Turbo pool: the fused kernel stores bf16 K/V rows into a landing
+            # buffer (out_loc = arange), then the pool quantizes them into its
+            # packed slabs via store_kv. The landing buffer only holds THIS
+            # forward's rows, never the whole cache.
+            kv_heads = self.kvcache._k_packed.shape[2] // self.kvcache._groups
+            k_land = self._scratch(
+                "turbo_k_land", rows, kv_heads, self.head_dim, dtype=self.kvcache._input_dtype
+            )
+            v_land = self._scratch(
+                "turbo_v_land", rows, kv_heads, self.head_dim, dtype=self.kvcache._input_dtype
+            )
+            out_loc = self._scratch("turbo_out_loc", rows, dtype=torch.int32)
+            out_loc.copy_(torch.arange(rows, device=out_loc.device, dtype=torch.int32))
+            q, gate = qsa_prepare(
+                attn.qkv,
+                attn.num_q_heads,
+                attn.num_kv_heads,
+                attn.q_norm_weight,
+                attn.k_norm_weight,
+                attn.eps,
+                index.q,
+                index.k,
+                index.q_norm_weight,
+                index.k_norm_weight,
+                index.eps,
+                md.positions,
+                self._index_rope_cache(),
+                md.q_rope_cache,
+                md.k_rope_cache,
+                out_loc,
+                md.token_to_req,
+                md.cu_seqlens,
+                md.ring_slots,
+                md.cmp_rows,
+                md.ring_rows,
+                ring,
+                self.kvcache.cmp_k_cache(slot),
+                md.q_index,
+                self.ratio,
+                store_ring,
+                self.kv_format,
+                k_land,
+                v_land,
+                None,
+                None,
+            )
+            self.kvcache.store_kv(k_land[:rows], v_land[:rows], batch.out_loc, layer_id)
+            if not store_ring:
+                qsa_store_rows(ring, md.ring_rows, index.k)
+            return q, gate
         q, gate = qsa_prepare(
             attn.qkv,
             attn.num_q_heads,
@@ -365,6 +417,29 @@ class QSASparseAttnBackend(BaseAttnBackend):
         assert isinstance(md, QSASparseMetadata) and md.q_index is not None
         return self._select(md.q_index, md, self._idx_slot[layer_id])
 
+    def _turbo_attend_rows(
+        self, q: torch.Tensor, indices: torch.Tensor, layer_id: int, batch: Batch, start: int, end: int
+    ) -> torch.Tensor:
+        """Attend rows ``[start, end)`` over their gather-dequantized selections."""
+        from freetoken.kernel.triton.qsa import qsa_sparse_paged_attention
+
+        md = batch.attn_metadata
+        k_m, v_m = self.kvcache.gather_rows(layer_id, indices[start:end], self.select_width)
+        heads, head_dim = k_m.shape[2], k_m.shape[3]
+        k4 = k_m.reshape(-1, 1, heads, head_dim)
+        v4 = v_m.reshape(-1, 1, heads, head_dim)
+        return qsa_sparse_paged_attention(
+            q[start:end],
+            k4,
+            v4,
+            indices[start:end],
+            md.block_table,
+            md.token_to_req[start:end],
+            torch.empty_like(q[start:end]),
+            gather=True,
+            positions=batch.positions[start:end] if batch.positions is not None else None,
+        )
+
     def qsa_attend(
         self,
         q: torch.Tensor,
@@ -376,6 +451,21 @@ class QSASparseAttnBackend(BaseAttnBackend):
         from freetoken.kernel.triton.qsa import qsa_sparse_paged_attention
 
         md = batch.attn_metadata
+        if getattr(self.kvcache, "is_turbo", False):
+            # Turbo pool: dequantize only the selected rows into the gather
+            # scratch and run the attend kernel over the fake PAGE_SIZE=1
+            # cache (no block-table lookup). rows * width can exceed the
+            # gather scratch budget on long prefills (every row gathers the
+            # full top-k), so process the rows in bounded chunks.
+            total = q.shape[0]
+            per_chunk = self.kvcache.gather_chunk_rows(self.select_width)
+            if total <= per_chunk:
+                return self._turbo_attend_rows(q, indices, layer_id, batch, 0, total)
+            outs = []
+            for start in range(0, total, per_chunk):
+                end = min(start + per_chunk, total)
+                outs.append(self._turbo_attend_rows(q, indices, layer_id, batch, start, end))
+            return torch.cat(outs, dim=0)
         return qsa_sparse_paged_attention(
             q,
             self.kvcache.k_cache(layer_id),
@@ -551,6 +641,13 @@ class QSASparseAttnBackend(BaseAttnBackend):
             "indices": empty(rows, self.select_width, dtype=torch.int32),
             "q_index": empty(rows, self.index_heads, self.index_head_dim, dtype=self.index_dtype),
         }
+        if getattr(self.kvcache, "is_turbo", False):
+            # the landing-buffer store path's static decode buffers: stable
+            # addresses so a captured graph's quantize reads the right rows
+            land_shape = (self.kvcache.num_kv_heads, self.head_dim)
+            self._graph["turbo_k_land"] = empty(rows, *land_shape, dtype=self.kvcache._input_dtype)
+            self._graph["turbo_v_land"] = empty(rows, *land_shape, dtype=self.kvcache._input_dtype)
+            self._graph["turbo_out_loc"] = empty(rows, dtype=torch.int32)
         if select_scratch:
             # zero once: the selection leaves its split counters at zero after every launch
             self._graph["select_scratch"] = torch.zeros((chunk, select_scratch), dtype=torch.int32, device=self.device)

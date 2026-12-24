@@ -59,6 +59,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     KV_FMT: tl.constexpr,
     USE_PDL: tl.constexpr,
     BOUNDED: tl.constexpr,
+    GATHER: tl.constexpr,
     F16_KV: tl.constexpr,
 ) -> None:
     # row * stride can overflow int32 for large row counts.
@@ -110,22 +111,31 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
         safe_token = tl.maximum(logical_token, 0)
         logical_page = safe_token // PAGE_SIZE
         page_offset = safe_token % PAGE_SIZE
-        valid = (
-            (request >= 0)
-            & (request < num_requests)
-            & (logical_token >= 0)
-            & (logical_page < PAGE_TABLE_WIDTH)
-        )
-        physical_page = tl.load(
-            block_table_ptr
-            + safe_request.to(tl.int64) * stride_table_req
-            + tl.minimum(logical_page, PAGE_TABLE_WIDTH - 1),
-            mask=valid,
-            other=-1,
-        )
-        valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
-        # physical_page * block stride can overflow int32 for large caches.
-        safe_page = tl.maximum(physical_page, 0).to(tl.int64)
+        if GATHER:
+            # The K/V rows live positionally in a dequantized gather scratch: row r's
+            # c-th selected token is scratch row ``r * stride_indices_row + c`` — a
+            # fake PAGE_SIZE=1 paged cache whose physical page is that scratch row.
+            # The block-table lookup and the context-width bound do not apply; the
+            # caller already resolved (and clamped) the physical rows.
+            valid = (request >= 0) & (request < num_requests) & (logical_token >= 0)
+            safe_page = row * stride_indices_row + columns.to(tl.int64)
+        else:
+            valid = (
+                (request >= 0)
+                & (request < num_requests)
+                & (logical_token >= 0)
+                & (logical_page < PAGE_TABLE_WIDTH)
+            )
+            physical_page = tl.load(
+                block_table_ptr
+                + safe_request.to(tl.int64) * stride_table_req
+                + tl.minimum(logical_page, PAGE_TABLE_WIDTH - 1),
+                mask=valid,
+                other=-1,
+            )
+            valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
+            # physical_page * block stride can overflow int32 for large caches.
+            safe_page = tl.maximum(physical_page, 0).to(tl.int64)
         # bf16 loads directly: through kv_tile the 64-row tile is scheduled differently and its register use changes
         if KV_FMT == "none":
             keys = tl.load(
@@ -325,8 +335,14 @@ def qsa_sparse_paged_attention(
     k_scale: torch.Tensor | None = None,
     v_scale: torch.Tensor | None = None,
     positions: torch.Tensor | None = None,
+    gather: bool = False,
 ) -> torch.Tensor:
-    """Run sparse GQA directly over paged K/V caches."""
+    """Run sparse GQA directly over paged K/V caches.
+
+    ``gather`` reads K/V positionally from a fake ``PAGE_SIZE=1`` paged cache: the
+    caller has already dequantized each query row's selected tokens into rows
+    ``row * width + c`` (e.g. a turbo codec pool's gather scratch), so the block
+    table is not consulted. """
 
     if q.ndim != 3 or k_cache.ndim != 4 or v_cache.shape != k_cache.shape:
         raise ValueError("QSA sparse attention received invalid Q/K/V shapes")
@@ -464,6 +480,7 @@ def qsa_sparse_paged_attention(
         USE_PDL=pdl,
         BOUNDED=positions is not None,
         F16_KV=f16_kv,
+        GATHER=gather,
         num_warps=partial_warps,
         # the pipeliner cannot predicate the gfx11 tile's asm pin
         num_stages=1 if f16_kv else 2,
