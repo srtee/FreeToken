@@ -142,9 +142,10 @@ def test_uploaded_scales_equalize_anisotropic_channels(codec):
     s, _ = res
     turbo_kv.innerq_upload_scales(codec, s, 1.0 / s)
     khat, _ = _roundtrip(codec, k2, v)[:2]
-    # compare in the scaled domain (what the codec quantizes)
-    xs = k2.float() * s.cuda()
-    rel_eq = ((khat.float() - xs).abs() / xs.abs().clamp_min(1e-6)).mean(dim=(0, 1))
+    # dequant unscales: the output is the raw domain again (quantize
+    # equalizes by s, dequant multiplies by 1/s). Compare there.
+    rel_eq = ((khat.float() - k2.float()).abs()
+              / k2.float().abs().clamp_min(1e-6)).mean(dim=(0, 1))
     assert rel_eq[1] < 0.5 * rel_base[1], (
         "weak channel relative error should drop >=2x")
     # the dominant channel's relative error must stay bounded (FWHT mixes

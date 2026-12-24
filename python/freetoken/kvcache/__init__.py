@@ -238,7 +238,7 @@ def create_kvcache_pool(
         if kv_codec not in CODEC_SPECS:
             raise ValueError(f"unknown kv codec {kv_codec!r}")
         spec = kv_specs[0]
-        return TurboQSAPool(
+        pool = TurboQSAPool(
             num_kv_heads=spec.num_kv_heads,
             num_layers=model_config.num_layers,
             head_dim=spec.head_dim,
@@ -258,6 +258,9 @@ def create_kvcache_pool(
             mrope=model_config.model_is_mrope,
             index_fp8=qsa_index_fp8,
         )
+        if kv_codec_tune == "innerq":
+            pool.arm_innerq_calibration()
+        return pool
 
     # QSA (Qwen3.8-Flash-Next): the same GQA group, but it stores one index key per
     # index_ratio tokens and adds per-request tiers sized by the concurrency, not the pages.

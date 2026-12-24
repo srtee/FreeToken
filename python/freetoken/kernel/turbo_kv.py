@@ -222,9 +222,16 @@ def innerq_download_stats(codec: str) -> tuple[torch.Tensor, torch.Tensor, int]:
 def innerq_upload_scales(codec: str, scale: torch.Tensor,
                          scale_inv: torch.Tensor) -> None:
     """Upload per-channel scales (128 f32 each) and disarm calibration.
-    Identity tensors keep the codec bit-exact."""
+    Identity tensors keep the codec bit-exact. Every JIT module carries its
+    own __device__ scale arrays, so both the quant and dequant modules get
+    the upload: quantize equalizes by ``scale``, dequant unscales by
+    ``scale_inv`` — a one-sided upload leaves dequant at identity and the
+    recovered rows off by the scale factor."""
     codec_id, bb = CODEC_SPECS[codec]
-    _upload_quant_module(codec_id, bb).innerq_upload(scale.cuda(), scale_inv.cuda())
+    scale = scale.cuda()
+    scale_inv = scale_inv.cuda()
+    _upload_quant_module(codec_id, bb).innerq_upload(scale, scale_inv)
+    _upload_dequant_module().innerq_upload(scale, scale_inv)
 
 
 def innerq_finalize_scales(sq: torch.Tensor, ch_max: torch.Tensor, count: int,

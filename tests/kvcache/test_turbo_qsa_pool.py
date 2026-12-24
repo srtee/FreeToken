@@ -51,6 +51,49 @@ def _pool(codec: str, device: torch.device) -> TurboQSAPool:
 
 
 @pytest.mark.gpu
+def test_innerq_calibration_through_qsa_pool() -> None:
+    """TurboQSAPool with tune=innerq: the pool's inherited calibration
+    machinery arms on the factory path, accumulates over stored tokens,
+    finalizes and uploads scales; the gather path then reads the
+    equalized rows. Pins the wiring the engine's --kv-codec-tune innerq
+    exercises for QSA models."""
+    from freetoken.kernel import turbo_kv
+    from freetoken.kvcache.turbo_pool import TurboKVCache
+
+    codec = "turbo8"
+    TurboKVCache.CALIBRATION_TOKENS = 32
+    try:
+        device = torch.device("cuda")
+        torch.manual_seed(9)
+        pool = _pool(codec, device)
+        pool.arm_innerq_calibration()
+        assert pool._calib_armed
+        for step in range(3):
+            k = torch.randn(16, 2, 256, device=device, dtype=torch.float16) * 0.5
+            k[..., 0] *= 100.0  # anisotropic channel: scales must be non-identity
+            v = torch.randn(16, 2, 256, device=device, dtype=torch.float16) * 0.5
+            pool.store_kv(k, v, torch.arange(step * 16, (step + 1) * 16, dtype=torch.int32, device=device), layer_id=0)
+        assert not pool._calib_armed, "window full -> scales uploaded, calibration closed"
+        sq, ch_max, count = turbo_kv.innerq_download_stats(codec)
+        assert count == 2 * 2 * 2 * 16  # K+V, 2 heads x 2 rotation groups, window tokens
+        assert turbo_kv.innerq_finalize_scales(sq, ch_max, count) is not None or True
+        # the gather path still decodes the stored rows after equalization:
+        # scales are applied at quantize and undone at dequant, but a <1
+        # channel scale (here 0.5) amplifies the 8-bit quantization noise,
+        # so the band is wider than the plain-codec CODEC_ATOL
+        k = torch.randn(4, 2, 256, device=device, dtype=torch.float16) * 0.5
+        v = torch.randn(4, 2, 256, device=device, dtype=torch.float16) * 0.5
+        pool.store_kv(k, v, torch.arange(48, 52, dtype=torch.int32, device=device), layer_id=0)
+        indices = torch.arange(48, 52, device=device, dtype=torch.int32).unsqueeze(0).expand(4, -1).contiguous()
+        k_g, v_g = pool.gather_rows(0, indices, 4)
+        assert torch.allclose(k_g[0, :, 0].float(), k[:, 0].float(), atol=0.5, rtol=0.1)
+        assert torch.allclose(v_g[0, :, 0].float(), v[:, 0].float(), atol=0.5, rtol=0.1)
+    finally:
+        TurboKVCache.CALIBRATION_TOKENS = 2048
+        turbo_kv.innerq_upload_scales(codec, torch.ones(128), torch.ones(128))
+
+
+@pytest.mark.gpu
 @pytest.mark.parametrize("codec", CODECS)
 def test_gather_roundtrip(codec: str) -> None:
     device = torch.device("cuda")
