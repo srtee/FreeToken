@@ -477,7 +477,11 @@ def _load_bank_cache(cache_dir: str | None, fp: dict, method, num_layers: int, w
     # kernel) in LEGACY_FORMAT (triton), losing which kernel actually packed
     # it; the fingerprint that gated this hit carries the true one.
     if stored.get("kernel"):
-        object.__setattr__(banks, "kind", stored["kind"])
+        # _store_bank_cache serializes str(kind); restore the enum so the
+        # engine's (kind, kernel) bind check compares like with like
+        from freetoken.layers.quantization import QuantKind
+
+        object.__setattr__(banks, "kind", QuantKind(stored["kind"]))
         object.__setattr__(banks, "kernel", stored["kernel"])
     if stored.get("ggml_types"):
         object.__setattr__(banks, "ggml_types", stored["ggml_types"])
